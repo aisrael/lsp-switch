@@ -13,6 +13,9 @@ toml.workspace = true
 
 [dev-dependencies]
 cucumber.workspace = true
+lsp-switch-fake-server = { path = "../fake-server" }
+lsp-switch-lsp = { path = "../lsp" }
+serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 

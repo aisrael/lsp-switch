@@ -1,0 +1,251 @@
+//! A fake language server that does what a script tells it.
+//!
+//! [`FakeServer`] works on messages in memory. [`serve`] runs it on a byte stream, so that a test
+//! can start it as a child process.
+//!
+//! A script is JSON:
+//!
+//! ```json
+//! {
+//!   "rules": [
+//!     {
+//!       "method": "textDocument/hover",
+//!       "send": [{ "method": "window/logMessage", "params": { "type": 3, "message": "hi" } }],
+//!       "result": { "contents": "text" }
+//!     }
+//!   ]
+//! }
+//! ```
+//!
+//! When a message with the method of a rule arrives, the server sends the messages in `send`. An
+//! entry with an `id` is a request to the client. Then, if the message was a request, the server
+//! answers with `result` or `error`. Without a rule, `initialize` and `shutdown` get a minimal
+//! answer, and each other request gets "method not found".
+
+use std::io;
+use std::io::Read;
+use std::io::Write;
+
+use lsp_switch_lsp::FrameDecoder;
+use lsp_switch_lsp::Id;
+use lsp_switch_lsp::Message;
+use lsp_switch_lsp::ResponseError;
+use lsp_switch_lsp::encode_frame;
+use serde::Deserialize;
+use serde_json::Value;
+use serde_json::json;
+
+/// The JSON-RPC code for an unknown method.
+pub const METHOD_NOT_FOUND: i64 = -32601;
+
+/// What the server does for each method.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Script {
+    /// The rules. The first rule that has the method applies.
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+}
+
+/// What the server does when one method arrives.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    /// The method of the incoming message.
+    pub method: String,
+    /// Messages to send first.
+    #[serde(default)]
+    pub send: Vec<Outgoing>,
+    /// The result of the response. The default is `null`.
+    #[serde(default)]
+    pub result: Value,
+    /// If set, the response is this error.
+    #[serde(default)]
+    pub error: Option<ResponseError>,
+}
+
+/// A notification, or with an `id` a request, from the server.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Outgoing {
+    /// The method.
+    pub method: String,
+    /// The ID of a request.
+    #[serde(default)]
+    pub id: Option<Id>,
+    /// The parameters.
+    #[serde(default)]
+    pub params: Option<Value>,
+}
+
+/// The fake server.
+#[derive(Debug, Default)]
+pub struct FakeServer {
+    script: Script,
+    exited: bool,
+}
+
+impl FakeServer {
+    /// Makes a server that follows `script`.
+    pub fn new(script: Script) -> Self {
+        Self {
+            script,
+            exited: false,
+        }
+    }
+
+    /// Whether the server got `exit`.
+    pub fn has_exited(&self) -> bool {
+        self.exited
+    }
+
+    /// Takes one message and returns the messages to send, in order.
+    pub fn handle(&mut self, message: Message) -> Vec<Message> {
+        let (id, method) = match message {
+            Message::Request { id, method, .. } => (Some(id), method),
+            Message::Notification { method, .. } => (None, method),
+            // The answer of the client to a request of this server.
+            Message::Response { .. } => return Vec::new(),
+        };
+        self.exited |= id.is_none() && method == "exit";
+
+        let rule = self.script.rules.iter().find(|rule| rule.method == method);
+        let mut messages: Vec<Message> = rule
+            .into_iter()
+            .flat_map(|rule| &rule.send)
+            .map(|outgoing| outgoing.to_message())
+            .collect();
+        if let Some(id) = id {
+            let outcome = match rule {
+                Some(rule) => rule.error.clone().map_or(Ok(rule.result.clone()), Err),
+                None => default_outcome(&method),
+            };
+            messages.push(Message::Response {
+                id: Some(id),
+                outcome,
+            });
+        }
+        messages
+    }
+}
+
+impl Outgoing {
+    fn to_message(&self) -> Message {
+        let method = self.method.clone();
+        let params = self.params.clone();
+        match &self.id {
+            Some(id) => Message::Request {
+                id: id.clone(),
+                method,
+                params,
+            },
+            None => Message::Notification { method, params },
+        }
+    }
+}
+
+fn default_outcome(method: &str) -> Result<Value, ResponseError> {
+    match method {
+        "initialize" => Ok(json!({"capabilities": {}, "serverInfo": {"name": "fake"}})),
+        "shutdown" => Ok(Value::Null),
+        _ => Err(ResponseError {
+            code: METHOD_NOT_FOUND,
+            message: format!("method not found: {method}"),
+            data: None,
+        }),
+    }
+}
+
+/// Serves `script` until `exit` arrives or `input` ends.
+///
+/// Fails if the input is not valid LSP.
+pub fn serve(script: Script, mut input: impl Read, mut output: impl Write) -> io::Result<()> {
+    let mut server = FakeServer::new(script);
+    let mut decoder = FrameDecoder::new();
+    let mut buffer = [0; 4096];
+    let invalid = |error| io::Error::new(io::ErrorKind::InvalidData, error);
+
+    while !server.has_exited() {
+        while let Some(body) = decoder
+            .next_frame()
+            .map_err(|error| invalid(Box::new(error) as Box<dyn std::error::Error + Send + Sync>))?
+        {
+            let message = Message::from_slice(&body).map_err(|error| invalid(Box::new(error)))?;
+            for reply in server.handle(message) {
+                output.write_all(&encode_frame(&reply.to_vec()))?;
+            }
+            output.flush()?;
+            if server.has_exited() {
+                return Ok(());
+            }
+        }
+        match input.read(&mut buffer)? {
+            0 if decoder.has_partial_frame() => return Err(io::ErrorKind::UnexpectedEof.into()),
+            0 => break,
+            read => decoder.push(&buffer[..read]),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use lsp_switch_lsp::Id;
+    use lsp_switch_lsp::Message;
+    use lsp_switch_lsp::encode_frame;
+    use serde_json::json;
+
+    use super::FakeServer;
+    use super::Script;
+    use super::serve;
+
+    fn request(method: &str) -> Message {
+        Message::Request {
+            id: Id::Number(1),
+            method: method.into(),
+            params: None,
+        }
+    }
+
+    #[test]
+    fn answers_by_rule() {
+        let script = json!({"rules": [{
+            "method": "a",
+            "send": [{"method": "ask", "id": "s1"}, {"method": "tell"}],
+            "error": {"code": 5, "message": "no"},
+        }]});
+        let mut server = FakeServer::new(serde_json::from_value(script).unwrap());
+        let replies = server.handle(request("a"));
+        assert!(matches!(&replies[0], Message::Request { method, .. } if method == "ask"));
+        assert!(matches!(&replies[1], Message::Notification { method, .. } if method == "tell"));
+        assert!(matches!(&replies[2], Message::Response { outcome: Err(e), .. } if e.code == 5));
+    }
+
+    #[test]
+    fn refuses_a_request_without_rule() {
+        let replies = FakeServer::default().handle(request("b"));
+        assert!(
+            matches!(&replies[..], [Message::Response { outcome: Err(e), .. }] if e.code == super::METHOD_NOT_FOUND)
+        );
+    }
+
+    #[test]
+    fn stops_at_exit() {
+        let exit = Message::Notification {
+            method: "exit".into(),
+            params: None,
+        };
+        let mut input = encode_frame(&exit.to_vec());
+        input.extend_from_slice(b"not read");
+        let mut output = Vec::new();
+        serve(Script::default(), input.as_slice(), &mut output).unwrap();
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn fails_on_a_cut_off_stream() {
+        let input = b"Content-Length: 10\r\n\r\n{";
+        let error = serve(Script::default(), input.as_slice(), Vec::new()).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+}

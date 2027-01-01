@@ -28,6 +28,7 @@ Names in environment variables are read as lower case, so a variable cannot set 
 | `crates/adapters`   | Inbound and outbound adapters.                             |
 | `crates/lsp-switch` | The `lsp-switch` and `lsp-switch-tee` binaries.            |
 | `crates/lspq`       | The `lspq` binary.                                         |
+| `crates/fake-server` | A fake language server for tests.                         |
 
 Design decisions are in [`docs/adrs`](docs/adrs).
 
