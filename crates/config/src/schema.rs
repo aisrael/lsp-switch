@@ -59,6 +59,8 @@ pub struct Language {
 pub struct Backend {
     /// The program and its arguments.
     pub command: Vec<String>,
+    /// Names of environment variables that the server does not get.
+    pub env_remove: Vec<String>,
     /// `initializationOptions` for the server.
     pub initialization_options: toml::Table,
     /// Whether the server answers only for open documents.
