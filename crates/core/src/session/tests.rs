@@ -451,3 +451,104 @@ fn a_response_to_an_unknown_request_is_dropped() {
     let actions = from_client(&mut ready(), json!({"id": 77, "result": null}));
     assert!(matches!(&actions[..], [Action::Warn(_)]), "{actions:?}");
 }
+
+#[test]
+fn cancels_the_request_of_the_client() {
+    let mut session = ready();
+    for id in [json!(1), json!("1")] {
+        from_client(&mut session, json!({"id": id, "method": "slow"}));
+    }
+    let cancel = |id: Value| json!({"method": "$/cancelRequest", "params": {"id": id}});
+    assert_eq!(
+        from_client(&mut session, cancel(json!("1"))),
+        [to_backend(cancel(json!(3)))]
+    );
+    // The backend still answers. After that, the ID is unknown.
+    let error = json!({"code": -32800, "message": "cancelled"});
+    assert_eq!(
+        from_backend(&mut session, json!({"id": 3, "error": error})),
+        [to_client(json!({"id": "1", "error": error}))]
+    );
+    assert_eq!(from_client(&mut session, cancel(json!("1"))), []);
+}
+
+#[test]
+fn cancels_the_request_of_the_server() {
+    let mut session = ready();
+    from_backend(&mut session, json!({"id": "s", "method": "ask"}));
+    let cancel = |id: Value| json!({"method": "$/cancelRequest", "params": {"id": id}});
+    assert_eq!(
+        from_backend(&mut session, cancel(json!("s"))),
+        [to_client(cancel(json!(2)))]
+    );
+}
+
+#[test]
+fn rewrites_progress_tokens() {
+    let mut session = ready();
+    let request = |id, work: &str, partial: Value| {
+        json!({"id": id, "method": "workspace/symbol", "params": {
+            "query": "q", "workDoneToken": work, "partialResultToken": partial,
+        }})
+    };
+    assert_eq!(
+        from_client(&mut session, request(7, "mine", json!(5))),
+        [to_backend(request(
+            2,
+            "lsp-switch/2/0",
+            json!("lsp-switch/2/1")
+        ))]
+    );
+    let progress =
+        |token: Value| json!({"method": "$/progress", "params": {"token": token, "value": [1]}});
+    for (sent, received) in [
+        ("lsp-switch/2/0", json!("mine")),
+        ("lsp-switch/2/1", json!(5)),
+    ] {
+        assert_eq!(
+            from_backend(&mut session, progress(json!(sent))),
+            [to_client(progress(received))]
+        );
+    }
+
+    let cancel = |token: &str| json!({"method": "window/workDoneProgress/cancel", "params": {"token": token}});
+    assert_eq!(
+        from_client(&mut session, cancel("mine")),
+        [to_backend(cancel("lsp-switch/2/0"))]
+    );
+
+    from_backend(&mut session, json!({"id": 2, "result": null}));
+    let late = progress(json!("lsp-switch/2/0"));
+    assert_eq!(from_backend(&mut session, late), []);
+}
+
+#[test]
+fn keeps_the_progress_tokens_of_the_server() {
+    let mut session = ready();
+    let progress = json!({"method": "$/progress", "params": {"token": "indexing", "value": {}}});
+    assert_eq!(
+        from_backend(&mut session, progress.clone()),
+        [to_client(progress)]
+    );
+    let cancel =
+        json!({"method": "window/workDoneProgress/cancel", "params": {"token": "indexing"}});
+    assert_eq!(
+        from_client(&mut session, cancel.clone()),
+        [to_backend(cancel)]
+    );
+}
+
+#[test]
+fn rewrites_the_progress_token_of_initialize() {
+    let mut session = connected();
+    let params = json!({"workDoneToken": 1});
+    from_client(
+        &mut session,
+        json!({"id": 1, "method": "initialize", "params": params}),
+    );
+    let progress = |token| json!({"method": "$/progress", "params": {"token": token, "value": 0}});
+    assert_eq!(
+        from_backend(&mut session, progress(json!("lsp-switch/1/0"))),
+        [to_client(progress(json!(1)))]
+    );
+}
