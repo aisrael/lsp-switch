@@ -1,0 +1,325 @@
+use lsp_switch_lsp::Message;
+use lsp_switch_lsp::error_code;
+use serde_json::Value;
+use serde_json::json;
+
+use super::BackendConfig;
+use super::STOP_LIMIT;
+use super::STOP_TIMER;
+use super::Session;
+use crate::event::Action;
+use crate::event::Event;
+use crate::id::BackendId;
+use crate::id::ClientId;
+use crate::ports::SessionPort;
+use crate::router::Route;
+
+const EDITOR: ClientId = ClientId(1);
+const OTHER: ClientId = ClientId(2);
+const RUST: BackendId = BackendId(1);
+const PYTHON: BackendId = BackendId(2);
+
+fn message(mut value: Value) -> Message {
+    value["jsonrpc"] = "2.0".into();
+    Message::from_slice(value.to_string().as_bytes()).unwrap()
+}
+
+fn config(backend: BackendId, extension: &str) -> BackendConfig {
+    BackendConfig {
+        route: Route {
+            backend,
+            file_extensions: vec![extension.to_string()],
+        },
+        initialization_options: json!({"from": "config"}),
+    }
+}
+
+fn from_client(session: &mut Session, value: Value) -> Vec<Action> {
+    session.handle(Event::FromClient(EDITOR, message(value)))
+}
+
+fn from_backend(session: &mut Session, value: Value) -> Vec<Action> {
+    session.handle(Event::FromBackend(RUST, message(value)))
+}
+
+fn to_client(value: Value) -> Action {
+    Action::SendToClient(EDITOR, message(value))
+}
+
+fn to_backend(value: Value) -> Action {
+    Action::SendToBackend(RUST, message(value))
+}
+
+/// A session with one backend and a connected client.
+fn connected() -> Session {
+    let mut session = Session::new(vec![config(RUST, "rs")]);
+    assert_eq!(session.handle(Event::ClientConnected(EDITOR)), []);
+    session
+}
+
+/// A session after `initialize`. The next request to the backend has the ID 2.
+fn ready() -> Session {
+    let mut session = connected();
+    from_client(
+        &mut session,
+        json!({"id": "i", "method": "initialize", "params": {}}),
+    );
+    from_backend(&mut session, json!({"id": 1, "result": {}}));
+    session
+}
+
+/// The error code of the only action, a response to the client.
+fn refused(actions: &[Action]) -> i64 {
+    match actions {
+        [
+            Action::SendToClient(
+                _,
+                Message::Response {
+                    outcome: Err(error),
+                    ..
+                },
+            ),
+        ] => error.code,
+        other => panic!("not one error response: {other:?}"),
+    }
+}
+
+#[test]
+fn the_client_initializes_the_backend() {
+    let mut session = connected();
+    let params = json!({"capabilities": {"x": 1}, "initializationOptions": {"from": "editor"}});
+    assert_eq!(
+        from_client(
+            &mut session,
+            json!({"id": "i", "method": "initialize", "params": params})
+        ),
+        [to_backend(
+            json!({"id": 1, "method": "initialize", "params": params})
+        )]
+    );
+    let result = json!({"capabilities": {"hoverProvider": true}});
+    assert_eq!(
+        from_backend(&mut session, json!({"id": 1, "result": result})),
+        [to_client(json!({"id": "i", "result": result}))]
+    );
+    let initialized = json!({"method": "initialized", "params": {}});
+    assert_eq!(
+        from_client(&mut session, initialized.clone()),
+        [to_backend(initialized)]
+    );
+}
+
+#[test]
+fn configured_options_replace_absent_options() {
+    for params in [json!({}), json!({"initializationOptions": null})] {
+        let mut session = connected();
+        let initialize = json!({"id": 9, "method": "initialize", "params": params});
+        assert_eq!(
+            from_client(&mut session, initialize),
+            [to_backend(json!({
+                "id": 1,
+                "method": "initialize",
+                "params": {"initializationOptions": {"from": "config"}},
+            }))]
+        );
+    }
+}
+
+#[test]
+fn a_client_can_initialize_again_after_an_error() {
+    let mut session = connected();
+    let initialize = json!({"id": 5, "method": "initialize", "params": {}});
+    from_client(&mut session, initialize.clone());
+    let error = json!({"code": 1, "message": "bad options", "data": {"retry": true}});
+    assert_eq!(
+        from_backend(&mut session, json!({"id": 1, "error": error})),
+        [to_client(json!({"id": 5, "error": error}))]
+    );
+    let actions = from_client(&mut session, initialize);
+    assert!(
+        matches!(&actions[..], [Action::SendToBackend(..)]),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn refuses_requests_in_the_wrong_phase() {
+    let hover = json!({"id": 7, "method": "textDocument/hover", "params": {}});
+    let initialize = json!({"id": 8, "method": "initialize", "params": {}});
+
+    let mut session = connected();
+    let code = refused(&from_client(&mut session, hover.clone()));
+    assert_eq!(code, error_code::SERVER_NOT_INITIALIZED);
+    from_client(&mut session, initialize.clone());
+    let code = refused(&from_client(&mut session, hover.clone()));
+    assert_eq!(code, error_code::SERVER_NOT_INITIALIZED);
+
+    let mut session = ready();
+    let code = refused(&from_client(&mut session, initialize));
+    assert_eq!(code, error_code::INVALID_REQUEST);
+    from_client(&mut session, json!({"id": 9, "method": "shutdown"}));
+    let code = refused(&from_client(&mut session, hover));
+    assert_eq!(code, error_code::INVALID_REQUEST);
+}
+
+#[test]
+fn drops_notifications_before_initialize() {
+    let did_open = json!({"method": "textDocument/didOpen", "params": {}});
+    assert_eq!(from_client(&mut connected(), did_open), []);
+}
+
+#[test]
+fn rewrites_request_ids() {
+    let mut session = ready();
+    let params = json!({"textDocument": {"uri": "file:///a.rs"}});
+    for (client_id, backend_id) in [(json!(1), 2), (json!("1"), 3)] {
+        assert_eq!(
+            from_client(
+                &mut session,
+                json!({"id": client_id, "method": "textDocument/hover", "params": params})
+            ),
+            [to_backend(
+                json!({"id": backend_id, "method": "textDocument/hover", "params": params})
+            )]
+        );
+    }
+    // The answers come in the other order.
+    assert_eq!(
+        from_backend(&mut session, json!({"id": 3, "result": "text"})),
+        [to_client(json!({"id": "1", "result": "text"}))]
+    );
+    assert_eq!(
+        from_backend(&mut session, json!({"id": 2, "result": "number"})),
+        [to_client(json!({"id": 1, "result": "number"}))]
+    );
+    let again = from_backend(&mut session, json!({"id": 2, "result": null}));
+    assert!(matches!(&again[..], [Action::Warn(_)]), "{again:?}");
+}
+
+#[test]
+fn shutdown_and_exit_stop_the_backend() {
+    let mut session = ready();
+    assert_eq!(
+        from_client(&mut session, json!({"id": 4, "method": "shutdown"})),
+        [to_client(json!({"id": 4, "result": null}))]
+    );
+    assert_eq!(
+        from_client(&mut session, json!({"method": "exit"})),
+        [
+            Action::Disconnect(EDITOR),
+            Action::SetTimer(STOP_TIMER, STOP_LIMIT),
+            to_backend(json!({"id": 2, "method": "shutdown"})),
+        ]
+    );
+    // The connection closes after `exit`. This changes nothing.
+    assert_eq!(session.handle(Event::ClientDisconnected(EDITOR)), []);
+    assert_eq!(
+        from_backend(&mut session, json!({"id": 2, "result": null})),
+        [to_backend(json!({"method": "exit"}))]
+    );
+    assert_eq!(
+        session.handle(Event::BackendExited(RUST)),
+        [Action::CancelTimer(STOP_TIMER), Action::Finish(Ok(()))]
+    );
+}
+
+#[test]
+fn a_client_that_disappears_is_a_failure() {
+    let mut session = ready();
+    session.handle(Event::ClientDisconnected(EDITOR));
+    let actions = session.handle(Event::BackendExited(RUST));
+    assert!(
+        matches!(&actions[..], [_, Action::Finish(Err(_))]),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn a_backend_without_initialize_gets_only_exit() {
+    let actions = connected().handle(Event::ClientDisconnected(EDITOR));
+    assert_eq!(actions[1..], [to_backend(json!({"method": "exit"}))]);
+}
+
+#[test]
+fn kills_a_backend_that_does_not_stop() {
+    let mut session = ready();
+    session.handle(Event::ClientDisconnected(EDITOR));
+    assert_eq!(
+        session.handle(Event::TimerFired(STOP_TIMER)),
+        [Action::KillBackend(RUST)]
+    );
+}
+
+#[test]
+fn a_crash_ends_open_requests_and_the_session() {
+    let mut session = ready();
+    from_client(&mut session, json!({"id": 6, "method": "slow"}));
+    let actions = session.handle(Event::BackendExited(RUST));
+    assert_eq!(refused(&actions[..1]), error_code::INTERNAL_ERROR);
+    assert_eq!(actions[1], Action::Disconnect(EDITOR));
+    assert!(
+        matches!(actions.last(), Some(Action::Finish(Err(_)))),
+        "{actions:?}"
+    );
+}
+
+#[test]
+fn a_crash_during_initialize_is_an_error_response() {
+    let mut session = connected();
+    from_client(
+        &mut session,
+        json!({"id": 1, "method": "initialize", "params": {}}),
+    );
+    let actions = session.handle(Event::BackendExited(RUST));
+    assert_eq!(refused(&actions[..1]), error_code::INTERNAL_ERROR);
+}
+
+#[test]
+fn refuses_a_second_client() {
+    let mut session = ready();
+    session.handle(Event::ClientConnected(OTHER));
+    let initialize = message(json!({"id": 1, "method": "initialize", "params": {}}));
+    let code = refused(&session.handle(Event::FromClient(OTHER, initialize)));
+    assert_eq!(code, error_code::REQUEST_FAILED);
+    // The first client continues to work.
+    assert_eq!(session.handle(Event::ClientDisconnected(OTHER)), []);
+}
+
+#[test]
+fn two_backends_share_one_client() {
+    let mut session = Session::new(vec![config(RUST, "rs"), config(PYTHON, "py")]);
+    session.handle(Event::ClientConnected(EDITOR));
+    let initialize = json!({"id": 1, "method": "initialize", "params": {}});
+    assert_eq!(from_client(&mut session, initialize).len(), 2);
+
+    // The client gets its answer after the last backend.
+    let first = session.handle(Event::FromBackend(
+        PYTHON,
+        message(json!({"id": 2, "result": {"from": "python"}})),
+    ));
+    assert_eq!(first, []);
+    assert_eq!(
+        from_backend(&mut session, json!({"id": 1, "result": {"from": "rust"}})),
+        [to_client(json!({"id": 1, "result": {"from": "rust"}}))]
+    );
+
+    let hover = |uri| {
+        json!({
+            "id": 2,
+            "method": "textDocument/hover",
+            "params": {"textDocument": {"uri": uri}},
+        })
+    };
+    let actions = from_client(&mut session, hover("file:///a.py"));
+    assert!(matches!(
+        &actions[..],
+        [Action::SendToBackend(PYTHON, Message::Request { .. })]
+    ));
+    let code = refused(&from_client(&mut session, hover("file:///a.go")));
+    assert_eq!(code, error_code::REQUEST_FAILED);
+
+    // The session finishes after the last backend.
+    session.handle(Event::ClientDisconnected(EDITOR));
+    assert_eq!(session.handle(Event::BackendExited(RUST)), []);
+    assert_eq!(session.handle(Event::BackendExited(PYTHON)).len(), 2);
+}

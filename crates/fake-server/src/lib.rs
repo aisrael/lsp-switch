@@ -36,12 +36,10 @@ use lsp_switch_lsp::Id;
 use lsp_switch_lsp::Message;
 use lsp_switch_lsp::ResponseError;
 use lsp_switch_lsp::encode_frame;
+use lsp_switch_lsp::error_code::METHOD_NOT_FOUND;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
-
-/// The JSON-RPC code for an unknown method.
-pub const METHOD_NOT_FOUND: i64 = -32601;
 
 /// The argument that makes a test program the fake server. The script file comes after it.
 pub const FAKE_SERVER: &str = "--fake-lsp-server";
