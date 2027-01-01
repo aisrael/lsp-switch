@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
 use std::process::Command;
 use std::process::ExitCode;
 use std::process::Output;
@@ -17,14 +16,11 @@ use cucumber::gherkin::Step;
 use cucumber::given;
 use cucumber::then;
 use cucumber::when;
-use lsp_switch_fake_server::Script;
+use lsp_switch_fake_server::FAKE_SERVER;
 use lsp_switch_lsp::FrameDecoder;
 use lsp_switch_lsp::encode_frame;
 use serde_json::Value;
 use tempfile::TempDir;
-
-/// The argument that makes this program the fake server.
-const FAKE_SERVER: &str = "--fake-lsp-server";
 
 /// The script file of the fake server, in the directory of the scenario.
 const SCRIPT: &str = "fake-server.json";
@@ -167,24 +163,10 @@ fn sent(world: &mut SwitchWorld, step: &Step) {
     assert_eq!(sent, json_values(step));
 }
 
-/// Runs this program as the fake server.
-fn serve_fake(script: &Path) -> std::io::Result<()> {
-    let script: Script = serde_json::from_slice(&fs::read(script)?)?;
-    lsp_switch_fake_server::serve(script, std::io::stdin().lock(), std::io::stdout().lock())
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|arg| arg == FAKE_SERVER) {
-        let script = args.next().expect("a script file");
-        return match serve_fake(Path::new(&script)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("fake server: {error}");
-                ExitCode::FAILURE
-            }
-        };
+    if let Some(code) = lsp_switch_fake_server::run_if_asked() {
+        return code;
     }
     SwitchWorld::cucumber()
         .fail_on_skipped()

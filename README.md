@@ -15,6 +15,8 @@ Later layers override earlier layers:
 
 An unknown key is an error. `lsp-switch config show` prints each effective value and its source.
 
+`env_remove` in `[backends.<name>]` lists environment variables that the server does not get. A server never gets the `LSP_SWITCH_` variables.
+
 Names in environment variables are read as lower case, so a variable cannot set a key that has capital letters.
 
 ## Crates

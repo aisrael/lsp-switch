@@ -21,10 +21,15 @@
 //! entry with an `id` is a request to the client. Then, if the message was a request, the server
 //! answers with `result` or `error`. Without a rule, `initialize` and `shutdown` get a minimal
 //! answer, and each other request gets "method not found".
+//!
+//! A rule can also have `stderr`, a text to write to stderr, and `exit`, an exit code. With `exit`
+//! the server stops after `send` and does not answer, as if it crashed.
 
+use std::fs;
 use std::io;
 use std::io::Read;
 use std::io::Write;
+use std::process::ExitCode;
 
 use lsp_switch_lsp::FrameDecoder;
 use lsp_switch_lsp::Id;
@@ -37,6 +42,9 @@ use serde_json::json;
 
 /// The JSON-RPC code for an unknown method.
 pub const METHOD_NOT_FOUND: i64 = -32601;
+
+/// The argument that makes a test program the fake server. The script file comes after it.
+pub const FAKE_SERVER: &str = "--fake-lsp-server";
 
 /// What the server does for each method.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -62,6 +70,12 @@ pub struct Rule {
     /// If set, the response is this error.
     #[serde(default)]
     pub error: Option<ResponseError>,
+    /// A line for stderr.
+    #[serde(default)]
+    pub stderr: Option<String>,
+    /// If set, the server stops with this exit code and does not answer.
+    #[serde(default)]
+    pub exit: Option<u8>,
 }
 
 /// A notification, or with an `id` a request, from the server.
@@ -82,7 +96,7 @@ pub struct Outgoing {
 #[derive(Debug, Default)]
 pub struct FakeServer {
     script: Script,
-    exited: bool,
+    exit_code: Option<u8>,
 }
 
 impl FakeServer {
@@ -90,13 +104,13 @@ impl FakeServer {
     pub fn new(script: Script) -> Self {
         Self {
             script,
-            exited: false,
+            exit_code: None,
         }
     }
 
-    /// Whether the server got `exit`.
-    pub fn has_exited(&self) -> bool {
-        self.exited
+    /// The exit code, after `exit` or after a rule that stops the server.
+    pub fn exit_code(&self) -> Option<u8> {
+        self.exit_code
     }
 
     /// Takes one message and returns the messages to send, in order.
@@ -107,7 +121,9 @@ impl FakeServer {
             // The answer of the client to a request of this server.
             Message::Response { .. } => return Vec::new(),
         };
-        self.exited |= id.is_none() && method == "exit";
+        if id.is_none() && method == "exit" {
+            self.exit_code = Some(0);
+        }
 
         let rule = self.script.rules.iter().find(|rule| rule.method == method);
         let mut messages: Vec<Message> = rule
@@ -115,6 +131,13 @@ impl FakeServer {
             .flat_map(|rule| &rule.send)
             .map(|outgoing| outgoing.to_message())
             .collect();
+        if let Some(text) = rule.and_then(|rule| rule.stderr.as_ref()) {
+            eprintln!("{text}");
+        }
+        if let Some(code) = rule.and_then(|rule| rule.exit) {
+            self.exit_code = Some(code);
+            return messages;
+        }
         if let Some(id) = id {
             let outcome = match rule {
                 Some(rule) => rule.error.clone().map_or(Ok(rule.result.clone()), Err),
@@ -156,16 +179,16 @@ fn default_outcome(method: &str) -> Result<Value, ResponseError> {
     }
 }
 
-/// Serves `script` until `exit` arrives or `input` ends.
+/// Serves `script` until the server stops or `input` ends. Returns the exit code.
 ///
 /// Fails if the input is not valid LSP.
-pub fn serve(script: Script, mut input: impl Read, mut output: impl Write) -> io::Result<()> {
+pub fn serve(script: Script, mut input: impl Read, mut output: impl Write) -> io::Result<u8> {
     let mut server = FakeServer::new(script);
     let mut decoder = FrameDecoder::new();
     let mut buffer = [0; 4096];
     let invalid = |error| io::Error::new(io::ErrorKind::InvalidData, error);
 
-    while !server.has_exited() {
+    loop {
         while let Some(body) = decoder
             .next_frame()
             .map_err(|error| invalid(Box::new(error) as Box<dyn std::error::Error + Send + Sync>))?
@@ -175,17 +198,39 @@ pub fn serve(script: Script, mut input: impl Read, mut output: impl Write) -> io
                 output.write_all(&encode_frame(&reply.to_vec()))?;
             }
             output.flush()?;
-            if server.has_exited() {
-                return Ok(());
+            if let Some(code) = server.exit_code() {
+                return Ok(code);
             }
         }
         match input.read(&mut buffer)? {
             0 if decoder.has_partial_frame() => return Err(io::ErrorKind::UnexpectedEof.into()),
-            0 => break,
+            0 => return Ok(0),
             read => decoder.push(&buffer[..read]),
         }
     }
-    Ok(())
+}
+
+/// Serves a script on stdio if the arguments of this program are [`FAKE_SERVER`] and a file.
+///
+/// A test program calls this first, so that it can start itself as the fake server.
+pub fn run_if_asked() -> Option<ExitCode> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next()? != FAKE_SERVER {
+        return None;
+    }
+    let result = args
+        .next()
+        .ok_or_else(|| io::Error::other("no script file"))
+        .and_then(fs::read)
+        .and_then(|script| Ok(serde_json::from_slice::<Script>(&script)?))
+        .and_then(|script| serve(script, io::stdin().lock(), io::stdout().lock()));
+    Some(match result {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("fake server: {error}");
+            ExitCode::FAILURE
+        }
+    })
 }
 
 #[cfg(test)]
@@ -238,7 +283,18 @@ mod tests {
         let mut input = encode_frame(&exit.to_vec());
         input.extend_from_slice(b"not read");
         let mut output = Vec::new();
-        serve(Script::default(), input.as_slice(), &mut output).unwrap();
+        let code = serve(Script::default(), input.as_slice(), &mut output).unwrap();
+        assert_eq!(code, 0);
+        assert!(output.is_empty());
+    }
+
+    #[test]
+    fn stops_without_an_answer_when_a_rule_says_so() {
+        let script = json!({"rules": [{"method": "crash", "exit": 3}]});
+        let input = encode_frame(&request("crash").to_vec());
+        let mut output = Vec::new();
+        let script = serde_json::from_value(script).unwrap();
+        assert_eq!(serve(script, input.as_slice(), &mut output).unwrap(), 3);
         assert!(output.is_empty());
     }
 

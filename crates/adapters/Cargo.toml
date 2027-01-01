@@ -6,5 +6,22 @@ edition.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[dependencies]
+lsp-switch-core = { path = "../core" }
+lsp-switch-lsp = { path = "../lsp" }
+tokio = { workspace = true, features = ["io-util", "process", "sync", "time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+libtest-mimic.workspace = true
+lsp-switch-fake-server = { path = "../fake-server" }
+serde_json.workspace = true
+tempfile.workspace = true
+
+# This test program is also the fake server, so it needs its own `main`.
+[[test]]
+name = "child"
+harness = false
+
 [lints]
 workspace = true
