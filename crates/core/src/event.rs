@@ -39,6 +39,12 @@ pub enum Action {
     Disconnect(ClientId),
     /// Send a message to a backend.
     SendToBackend(BackendId, Message),
+    /// Kill a backend that does not stop. [`Event::BackendExited`] comes when it is gone.
+    KillBackend(BackendId),
+    /// Write a warning to the log.
+    Warn(String),
+    /// Stop the process. All backends are gone. The error says why this is a failure.
+    Finish(Result<(), String>),
     /// Watch the files that match the glob patterns, for one backend.
     WatchFiles(BackendId, Vec<String>),
     /// Stop all file watching for one backend.

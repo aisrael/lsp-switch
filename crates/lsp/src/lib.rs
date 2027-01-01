@@ -3,6 +3,7 @@
 //! This crate does no I/O (ADR 004). An adapter reads bytes from its transport, gives them to a
 //! [`FrameDecoder`], and parses each frame with [`Message::from_slice`].
 
+pub mod error_code;
 mod framing;
 mod message;
 

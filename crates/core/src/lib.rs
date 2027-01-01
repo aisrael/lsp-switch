@@ -9,7 +9,9 @@ pub mod event;
 pub mod id;
 pub mod ports;
 pub mod router;
+pub mod session;
 
 pub use event::Action;
 pub use event::Event;
 pub use ports::SessionPort;
+pub use session::Session;
