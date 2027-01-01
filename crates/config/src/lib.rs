@@ -2,6 +2,7 @@
 //!
 //! A later layer overrides an earlier one. An unknown key in a layer is an error.
 
+mod language;
 mod layers;
 mod schema;
 
@@ -16,11 +17,14 @@ use toml::Value;
 use crate::layers::Layers;
 use crate::layers::nest;
 
+pub use crate::language::select_language;
 pub use crate::layers::Source;
 pub use crate::schema::Backend;
 pub use crate::schema::Config;
 pub use crate::schema::Daemon;
 pub use crate::schema::Language;
+pub use crate::schema::Log;
+pub use crate::schema::LogLevel;
 pub use crate::schema::OpenApi;
 
 const DEFAULTS: &str = include_str!("default.toml");
@@ -211,6 +215,13 @@ fn add_env(layers: &mut Layers, env: &BTreeMap<OsString, OsString>) -> Result<()
 
 /// Checks the rules that involve more than one value.
 fn validate(config: &Config) -> Result<(), ConfigError> {
+    if let Some(name) = &config.language
+        && !config.languages.contains_key(name)
+    {
+        return Err(ConfigError::Invalid(format!(
+            "language `{name}` is not defined"
+        )));
+    }
     for (name, language) in &config.languages {
         if let Some(backend) = language
             .backends

@@ -1,5 +1,8 @@
 # Built-in defaults. This is the lowest configuration layer.
 
+[log]
+level = "info"
+
 [daemon]
 idle_timeout_secs = 300
 
