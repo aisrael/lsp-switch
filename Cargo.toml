@@ -1,6 +1,17 @@
-[package]
-name = "lspswitch"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+repository = "https://github.com/aisrael/lsp-switch"
+# No release before S7. The license is not yet selected.
+publish = false
 
-[dependencies]
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"

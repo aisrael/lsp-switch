@@ -1,0 +1,10 @@
+[package]
+name = "lsp-switch-query"
+description = "Query operations of lsp-switch on an LSP connection"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

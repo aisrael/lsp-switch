@@ -1,0 +1,10 @@
+[package]
+name = "lsp-switch-lsp"
+description = "LSP framing and JSON-RPC messages for lsp-switch"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

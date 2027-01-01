@@ -1,0 +1,10 @@
+[package]
+name = "lsp-switch-core"
+description = "Domain, ports and multiplexing rules of lsp-switch, without I/O"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
