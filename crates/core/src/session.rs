@@ -2,7 +2,7 @@
 //!
 //! Now it serves one client, the **primary client**. Its `initialize` starts the backends. When
 //! it leaves, the session stops them: it sends `shutdown`, then `exit`, and kills a backend that
-//! does not stop in time. The last action of a session is [`Action::Finish`].
+//! does not stop in time. Requests and notifications from a backend go to the primary client. The last action of a session is [`Action::Finish`].
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -25,6 +25,10 @@ use crate::router::Router;
 
 /// How long the backends have to stop. An editor does not wait long for its language server.
 pub const STOP_LIMIT: Duration = Duration::from_millis(1500);
+
+mod server_requests;
+
+use server_requests::answer_without_client;
 
 const STOP_TIMER: TimerId = TimerId(0);
 
@@ -65,6 +69,16 @@ enum Pending {
     Shutdown,
 }
 
+/// A request from a backend that a client has not answered.
+#[derive(Debug)]
+struct Asked {
+    backend: BackendId,
+    /// The ID that the backend chose.
+    id: Id,
+    /// The answer if the client leaves.
+    fallback: Outcome,
+}
+
 /// The open `initialize` request and the answers until now.
 #[derive(Debug)]
 struct Initialize {
@@ -83,6 +97,8 @@ pub struct Session {
     initialize: Option<Initialize>,
     /// Open requests by the ID that the backend knows.
     pending: BTreeMap<(BackendId, i64), Pending>,
+    /// Open requests from backends by the ID that the client knows.
+    asked: BTreeMap<(ClientId, i64), Asked>,
     last_id: i64,
     /// Set when the session stops. It is the value for [`Action::Finish`].
     stopping: Option<Result<(), String>>,
@@ -130,6 +146,7 @@ impl Session {
             primary: None,
             initialize: None,
             pending: BTreeMap::new(),
+            asked: BTreeMap::new(),
             last_id: 0,
             stopping: None,
             actions: Vec::new(),
@@ -161,7 +178,16 @@ impl Session {
                     }
                 }
             }
-            Message::Response { .. } => self.warn("a client answered an unknown request"),
+            Message::Response { id, outcome } => {
+                let asked = match id {
+                    Some(Id::Number(id)) => self.asked.remove(&(client, id)),
+                    _ => None,
+                };
+                match asked {
+                    Some(asked) => self.answer(asked.backend, asked.id, outcome),
+                    None => self.warn("a client answered an unknown request"),
+                }
+            }
         }
     }
 
@@ -277,16 +303,39 @@ impl Session {
                     None => self.warn("a backend answered an unknown request"),
                 }
             }
-            Message::Request { id, .. } => {
-                let error = response_error(error_code::METHOD_NOT_FOUND, "not supported yet");
-                let response = Message::Response {
-                    id: Some(id),
-                    outcome: Err(error),
+            Message::Request { id, method, params } => {
+                let fallback = answer_without_client(&method, params.as_ref());
+                let Some(client) = self.reachable_primary() else {
+                    return self.answer(backend, id, fallback);
                 };
-                self.send_to_backend(backend, response);
+                self.last_id += 1;
+                let asked = Asked {
+                    backend,
+                    id,
+                    fallback,
+                };
+                self.asked.insert((client, self.last_id), asked);
+                let id = Id::Number(self.last_id);
+                self.send_to_client(client, Message::Request { id, method, params });
             }
-            Message::Notification { .. } => {}
+            // The ID in it is not rewritten yet, as for clients.
+            Message::Notification { method, .. } if method == "$/cancelRequest" => {}
+            Message::Notification { .. } => {
+                if let Some(client) = self.reachable_primary() {
+                    self.send_to_client(client, message);
+                }
+            }
         }
+    }
+
+    /// The primary client, if it can take requests and notifications from a backend.
+    ///
+    /// A server can send some messages before it answers `initialize`.
+    fn reachable_primary(&self) -> Option<ClientId> {
+        let phase = self.clients.get(&self.primary?)?;
+        matches!(phase, Phase::Initializing | Phase::Ready)
+            .then_some(self.primary)
+            .flatten()
     }
 
     fn backend_exited(&mut self, backend: BackendId) {
@@ -297,6 +346,7 @@ impl Session {
             .into_iter()
             .partition(|((owner, _), _)| *owner == backend);
         self.pending = open;
+        self.asked.retain(|_, asked| asked.backend != backend);
         for pending in BTreeMap::into_values(gone) {
             let error = response_error(error_code::INTERNAL_ERROR, "the language server stopped");
             match pending {
@@ -320,6 +370,14 @@ impl Session {
         let Some(phase) = self.clients.remove(&client) else {
             return;
         };
+        // A backend that waits for an answer possibly cannot stop.
+        let (left, open) = std::mem::take(&mut self.asked)
+            .into_iter()
+            .partition(|((owner, _), _)| *owner == client);
+        self.asked = open;
+        for asked in BTreeMap::into_values(left) {
+            self.answer(asked.backend, asked.id, asked.fallback);
+        }
         if self.clients.is_empty() {
             self.stop(if phase == Phase::ShutDown {
                 Ok(())
@@ -393,6 +451,12 @@ impl Session {
             outcome,
         };
         self.send_to_client(request.client, response);
+    }
+
+    /// Answers a request from a backend.
+    fn answer(&mut self, backend: BackendId, id: Id, outcome: Outcome) {
+        let id = Some(id);
+        self.send_to_backend(backend, Message::Response { id, outcome });
     }
 
     /// Sends a message to a client, if it is still connected.

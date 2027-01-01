@@ -323,3 +323,131 @@ fn two_backends_share_one_client() {
     assert_eq!(session.handle(Event::BackendExited(RUST)), []);
     assert_eq!(session.handle(Event::BackendExited(PYTHON)).len(), 2);
 }
+
+/// Each row of section 5.3 of the plan: a request from the server, and the answer without a client.
+fn server_requests() -> Vec<(&'static str, Value, Value)> {
+    let null = json!({"result": null});
+    vec![
+        (
+            "workspace/configuration",
+            json!({"items": [{"section": "a"}, {"section": "b"}]}),
+            json!({"result": [null, null]}),
+        ),
+        (
+            "client/registerCapability",
+            json!({"registrations": []}),
+            null.clone(),
+        ),
+        (
+            "client/unregisterCapability",
+            json!({"unregisterations": []}),
+            null.clone(),
+        ),
+        (
+            "window/workDoneProgress/create",
+            json!({"token": "t"}),
+            null.clone(),
+        ),
+        (
+            "workspace/semanticTokens/refresh",
+            Value::Null,
+            null.clone(),
+        ),
+        (
+            "workspace/applyEdit",
+            json!({"edit": {}}),
+            json!({"result": {"applied": false, "failureReason": "no editor is connected"}}),
+        ),
+        (
+            "window/showMessageRequest",
+            json!({"type": 1, "message": "m"}),
+            null,
+        ),
+        (
+            "experimental/other",
+            json!({}),
+            json!({"error": {"code": -32601, "message": "no editor is connected"}}),
+        ),
+    ]
+}
+
+#[test]
+fn the_client_answers_requests_from_the_server() {
+    for (method, params, _) in server_requests() {
+        let mut session = ready();
+        let request =
+            |id: Value| json!({"id": id, "method": method, "params": params, "jsonrpc": "2.0"});
+        assert_eq!(
+            from_backend(&mut session, request(json!("s1"))),
+            [to_client(request(json!(2)))],
+            "{method}"
+        );
+        for outcome in [
+            json!({"result": [1]}),
+            json!({"error": {"code": 4, "message": "no"}}),
+        ] {
+            let mut session = ready();
+            from_backend(&mut session, request(json!("s1")));
+            let (mut reply, mut expected) = (outcome.clone(), outcome);
+            reply["id"] = 2.into();
+            expected["id"] = "s1".into();
+            assert_eq!(from_client(&mut session, reply), [to_backend(expected)]);
+        }
+    }
+}
+
+#[test]
+fn the_session_answers_when_the_client_shut_down() {
+    for (method, params, mut answer) in server_requests() {
+        let mut session = ready();
+        from_client(&mut session, json!({"id": 1, "method": "shutdown"}));
+        let request = json!({"id": 5, "method": method, "params": params});
+        answer["id"] = 5.into();
+        let actions = from_backend(&mut session, request);
+        assert_eq!(actions, [to_backend(answer)], "{method}");
+    }
+}
+
+#[test]
+fn the_session_answers_open_requests_when_the_client_leaves() {
+    for (method, params, mut answer) in server_requests() {
+        let mut session = ready();
+        from_backend(
+            &mut session,
+            json!({"id": 5, "method": method, "params": params}),
+        );
+        answer["id"] = 5.into();
+        let actions = session.handle(Event::ClientDisconnected(EDITOR));
+        assert_eq!(actions[0], to_backend(answer), "{method}");
+    }
+}
+
+#[test]
+fn notifications_from_the_server_go_to_the_client() {
+    let log = json!({"method": "window/logMessage", "params": {"type": 3, "message": "m"}});
+    // A server can log before it answers `initialize`.
+    let mut session = connected();
+    from_client(
+        &mut session,
+        json!({"id": 1, "method": "initialize", "params": {}}),
+    );
+    assert_eq!(
+        from_backend(&mut session, log.clone()),
+        [to_client(log.clone())]
+    );
+
+    let mut session = ready();
+    let private = json!({"method": "experimental/serverStatus", "params": {"health": "ok"}});
+    assert_eq!(
+        from_backend(&mut session, private.clone()),
+        [to_client(private)]
+    );
+    from_client(&mut session, json!({"id": 2, "method": "shutdown"}));
+    assert_eq!(from_backend(&mut session, log), []);
+}
+
+#[test]
+fn a_response_to_an_unknown_request_is_dropped() {
+    let actions = from_client(&mut ready(), json!({"id": 77, "result": null}));
+    assert!(matches!(&actions[..], [Action::Warn(_)]), "{actions:?}");
+}
