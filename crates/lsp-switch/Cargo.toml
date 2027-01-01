@@ -8,16 +8,20 @@ publish.workspace = true
 
 [dependencies]
 clap.workspace = true
+lsp-switch-adapters = { path = "../adapters" }
 lsp-switch-config = { path = "../config" }
+lsp-switch-core = { path = "../core" }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
 cucumber.workspace = true
 lsp-switch-fake-server = { path = "../fake-server" }
 lsp-switch-lsp = { path = "../lsp" }
-serde_json.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
 
 [[test]]
 name = "cucumber"

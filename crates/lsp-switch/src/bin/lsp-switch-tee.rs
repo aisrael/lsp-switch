@@ -1,8 +1,7 @@
-//! The `lsp-switch-tee` binary.
+//! The `lsp-switch-tee` binary, for editors that cannot pass arguments to a language server.
 
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    eprintln!("lsp-switch-tee: not implemented yet");
-    ExitCode::FAILURE
+    lsp_switch::run_tee()
 }

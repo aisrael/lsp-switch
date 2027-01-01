@@ -4,6 +4,7 @@
 //! types. The real defaults are in `default.toml`.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 
@@ -11,6 +12,10 @@ use serde::Deserialize;
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// The language to serve. If it is not set, it comes from the root markers.
+    pub language: Option<String>,
+    /// Settings of the log.
+    pub log: Log,
     /// Settings of the daemon.
     pub daemon: Daemon,
     /// Settings of the HTTP API.
@@ -19,6 +24,33 @@ pub struct Config {
     pub languages: BTreeMap<String, Language>,
     /// The language servers, by name.
     pub backends: BTreeMap<String, Backend>,
+}
+
+/// `[log]`
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct Log {
+    /// The least important level that goes into the log.
+    pub level: LogLevel,
+    /// The log file. If it is not set, the log goes to stderr.
+    pub file: Option<PathBuf>,
+}
+
+/// A log level.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    /// Failures.
+    Error,
+    /// Also possible problems.
+    Warn,
+    /// Also the output of the language server, and its start and stop.
+    #[default]
+    Info,
+    /// Also details.
+    Debug,
+    /// Everything.
+    Trace,
 }
 
 /// `[daemon]`
