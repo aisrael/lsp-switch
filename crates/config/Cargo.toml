@@ -1,0 +1,10 @@
+[package]
+name = "lsp-switch-config"
+description = "Configuration layers of lsp-switch"
+version.workspace = true
+edition.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

@@ -3,5 +3,29 @@
 version = 4
 
 [[package]]
-name = "lspswitch"
+name = "lsp-switch"
+version = "0.1.0"
+
+[[package]]
+name = "lsp-switch-adapters"
+version = "0.1.0"
+
+[[package]]
+name = "lsp-switch-config"
+version = "0.1.0"
+
+[[package]]
+name = "lsp-switch-core"
+version = "0.1.0"
+
+[[package]]
+name = "lsp-switch-lsp"
+version = "0.1.0"
+
+[[package]]
+name = "lsp-switch-query"
+version = "0.1.0"
+
+[[package]]
+name = "lspq"
 version = "0.1.0"
