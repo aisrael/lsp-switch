@@ -658,6 +658,9 @@ dependencies = [
  "clap",
  "cucumber",
  "lsp-switch-config",
+ "lsp-switch-fake-server",
+ "lsp-switch-lsp",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml",
@@ -681,6 +684,15 @@ name = "lsp-switch-core"
 version = "0.1.0"
 dependencies = [
  "lsp-switch-lsp",
+]
+
+[[package]]
+name = "lsp-switch-fake-server"
+version = "0.1.0"
+dependencies = [
+ "lsp-switch-lsp",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
