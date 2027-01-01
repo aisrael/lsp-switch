@@ -10,3 +10,5 @@ pub const INTERNAL_ERROR: i64 = -32603;
 pub const SERVER_NOT_INITIALIZED: i64 = -32002;
 /// The request is correct, but it failed.
 pub const REQUEST_FAILED: i64 = -32803;
+/// The client cancelled the request.
+pub const REQUEST_CANCELLED: i64 = -32800;

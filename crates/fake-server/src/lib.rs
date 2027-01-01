@@ -23,7 +23,8 @@
 //! answer, and each other request gets "method not found".
 //!
 //! A rule can also have `stderr`, a text to write to stderr, and `exit`, an exit code. With `exit`
-//! the server stops after `send` and does not answer, as if it crashed.
+//! the server stops after `send` and does not answer, as if it crashed. With
+//! `hold`, a request gets no answer until the client cancels it.
 
 use std::fs;
 use std::io;
@@ -37,6 +38,7 @@ use lsp_switch_lsp::Message;
 use lsp_switch_lsp::ResponseError;
 use lsp_switch_lsp::encode_frame;
 use lsp_switch_lsp::error_code::METHOD_NOT_FOUND;
+use lsp_switch_lsp::error_code::REQUEST_CANCELLED;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -71,6 +73,9 @@ pub struct Rule {
     /// A line for stderr.
     #[serde(default)]
     pub stderr: Option<String>,
+    /// Whether a request waits until the client cancels it.
+    #[serde(default)]
+    pub hold: bool,
     /// If set, the server stops with this exit code and does not answer.
     #[serde(default)]
     pub exit: Option<u8>,
@@ -94,6 +99,7 @@ pub struct Outgoing {
 #[derive(Debug, Default)]
 pub struct FakeServer {
     script: Script,
+    held: Vec<Id>,
     exit_code: Option<u8>,
 }
 
@@ -102,6 +108,7 @@ impl FakeServer {
     pub fn new(script: Script) -> Self {
         Self {
             script,
+            held: Vec::new(),
             exit_code: None,
         }
     }
@@ -115,6 +122,9 @@ impl FakeServer {
     pub fn handle(&mut self, message: Message) -> Vec<Message> {
         let (id, method) = match message {
             Message::Request { id, method, .. } => (Some(id), method),
+            Message::Notification { method, params } if method == "$/cancelRequest" => {
+                return self.cancel(params.as_ref()).into_iter().collect();
+            }
             Message::Notification { method, .. } => (None, method),
             // The answer of the client to a request of this server.
             Message::Response { .. } => return Vec::new(),
@@ -137,6 +147,10 @@ impl FakeServer {
             return messages;
         }
         if let Some(id) = id {
+            if rule.is_some_and(|rule| rule.hold) {
+                self.held.push(id);
+                return messages;
+            }
             let outcome = match rule {
                 Some(rule) => rule.error.clone().map_or(Ok(rule.result.clone()), Err),
                 None => default_outcome(&method),
@@ -147,6 +161,20 @@ impl FakeServer {
             });
         }
         messages
+    }
+
+    /// Answers a request that waits.
+    fn cancel(&mut self, params: Option<&Value>) -> Option<Message> {
+        let id = Id::deserialize(params?.get("id")?).ok()?;
+        let index = self.held.iter().position(|held| *held == id)?;
+        Some(Message::Response {
+            id: Some(self.held.remove(index)),
+            outcome: Err(ResponseError {
+                code: REQUEST_CANCELLED,
+                message: "cancelled".to_string(),
+                data: None,
+            }),
+        })
     }
 }
 

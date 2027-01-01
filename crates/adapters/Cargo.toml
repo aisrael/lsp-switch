@@ -18,9 +18,13 @@ lsp-switch-fake-server = { path = "../fake-server" }
 serde_json.workspace = true
 tempfile.workspace = true
 
-# This test program is also the fake server, so it needs its own `main`.
+# These test programs are also the fake server, so they need their own `main`.
 [[test]]
 name = "child"
+harness = false
+
+[[test]]
+name = "runtime"
 harness = false
 
 [lints]
