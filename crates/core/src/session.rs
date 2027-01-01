@@ -12,6 +12,7 @@ use lsp_switch_lsp::Message;
 use lsp_switch_lsp::ResponseError;
 use lsp_switch_lsp::error_code;
 use serde_json::Value;
+use serde_json::json;
 
 use crate::event::Action;
 use crate::event::Event;
@@ -26,8 +27,14 @@ use crate::router::Router;
 /// How long the backends have to stop. An editor does not wait long for its language server.
 pub const STOP_LIMIT: Duration = Duration::from_millis(1500);
 
+mod progress;
 mod server_requests;
 
+use progress::Tokens;
+use progress::backend_token;
+use progress::is_backend_token;
+use progress::parse_backend_token;
+use progress::replace_tokens;
 use server_requests::answer_without_client;
 
 const STOP_TIMER: TimerId = TimerId(0);
@@ -60,7 +67,15 @@ struct Backend {
 
 /// A request that a backend has not answered.
 #[derive(Debug)]
-enum Pending {
+struct Pending {
+    origin: Origin,
+    /// The progress tokens of the client. They are valid until the answer.
+    tokens: Tokens,
+}
+
+/// Where a request to a backend comes from.
+#[derive(Debug)]
+enum Origin {
     /// Forwarded from a client.
     Client(ClientRequest),
     /// The `initialize` of the primary client.
@@ -167,9 +182,14 @@ impl Session {
                 self.actions.push(Action::Disconnect(client));
                 self.remove_client(client);
             }
-            // The IDs in `$/cancelRequest` are not rewritten yet. A server can ignore a cancel,
-            // but a wrong ID would cancel a different request.
-            Message::Notification { method, .. } if method == "$/cancelRequest" => {}
+            Message::Notification { method, params } if method == "$/cancelRequest" => {
+                self.cancel_from_client(client, params);
+            }
+            Message::Notification {
+                method,
+                params: Some(params),
+            } if method == "window/workDoneProgress/cancel"
+                && self.cancel_progress(client, &params) => {}
             Message::Notification { method, params } => {
                 if phase == Phase::Ready {
                     for backend in self.router.route(&method, params.as_ref()) {
@@ -225,8 +245,8 @@ impl Session {
                 let backends = self.router.route(&method, params.as_ref());
                 match backends.first() {
                     Some(backend) => {
-                        let pending = Pending::Client(request);
-                        return self.request_backend(*backend, pending, &method, params);
+                        let origin = Origin::Client(request);
+                        return self.request_backend(*backend, origin, &method, params);
                     }
                     None => refuse(
                         error_code::REQUEST_FAILED,
@@ -252,7 +272,7 @@ impl Session {
             .collect();
         for (backend, options) in backends {
             let params = with_default_options(params.clone(), options);
-            self.request_backend(backend, Pending::Initialize, "initialize", params);
+            self.request_backend(backend, Origin::Initialize, "initialize", params);
         }
     }
 
@@ -296,10 +316,10 @@ impl Session {
                     Some(Id::Number(id)) => self.pending.remove(&(backend, id)),
                     _ => None,
                 };
-                match pending {
-                    Some(Pending::Client(request)) => self.respond(request, outcome),
-                    Some(Pending::Initialize) => self.initialize_answered(backend, outcome),
-                    Some(Pending::Shutdown) => self.send_exit(backend),
+                match pending.map(|pending| pending.origin) {
+                    Some(Origin::Client(request)) => self.respond(request, outcome),
+                    Some(Origin::Initialize) => self.initialize_answered(backend, outcome),
+                    Some(Origin::Shutdown) => self.send_exit(backend),
                     None => self.warn("a backend answered an unknown request"),
                 }
             }
@@ -318,13 +338,99 @@ impl Session {
                 let id = Id::Number(self.last_id);
                 self.send_to_client(client, Message::Request { id, method, params });
             }
-            // The ID in it is not rewritten yet, as for clients.
-            Message::Notification { method, .. } if method == "$/cancelRequest" => {}
+            Message::Notification { method, params } if method == "$/cancelRequest" => {
+                self.cancel_from_backend(backend, params);
+            }
+            Message::Notification {
+                method,
+                params: Some(params),
+            } if method == "$/progress" && params.get("token").is_some_and(is_backend_token) => {
+                self.progress(backend, params);
+            }
             Message::Notification { .. } => {
                 if let Some(client) = self.reachable_primary() {
                     self.send_to_client(client, message);
                 }
             }
+        }
+    }
+
+    /// Cancels a request of a client. The answer can be on its way, so an unknown ID is normal.
+    fn cancel_from_client(&mut self, client: ClientId, params: Option<Value>) {
+        let Some(id) = params.and_then(cancelled_id) else {
+            return;
+        };
+        let request = ClientRequest { client, id };
+        let found = self.pending.iter().find(
+            |(_, pending)| matches!(&pending.origin, Origin::Client(open) if *open == request),
+        );
+        if let Some(((backend, id), _)) = found {
+            let (backend, id) = (*backend, *id);
+            self.send_to_backend(backend, cancel(id));
+        }
+    }
+
+    /// Cancels a request that a backend sent to a client.
+    fn cancel_from_backend(&mut self, backend: BackendId, params: Option<Value>) {
+        let Some(id) = params.and_then(cancelled_id) else {
+            return;
+        };
+        let found = self
+            .asked
+            .iter()
+            .find(|(_, asked)| asked.backend == backend && asked.id == id);
+        if let Some(((client, id), _)) = found {
+            let (client, id) = (*client, *id);
+            self.send_to_client(client, cancel(id));
+        }
+    }
+
+    /// Cancels the work for a token that the client chose. Returns false for another token: the
+    /// backend made it, so it goes to the backend without a change.
+    fn cancel_progress(&mut self, client: ClientId, params: &Value) -> bool {
+        let token = params.get("token");
+        let found = self.pending.iter().find_map(|((backend, id), pending)| {
+            let index = pending
+                .tokens
+                .iter()
+                .position(|open| open.is_some() && open.as_ref() == token)?;
+            (self.owner(&pending.origin) == Some(client)).then_some((*backend, *id, index))
+        });
+        let Some((backend, id, index)) = found else {
+            return false;
+        };
+        let message = Message::Notification {
+            method: "window/workDoneProgress/cancel".to_string(),
+            params: Some(json!({"token": backend_token(id, index)})),
+        };
+        self.send_to_backend(backend, message);
+        true
+    }
+
+    /// Sends progress to the client that made the request, with the token of the client.
+    fn progress(&mut self, backend: BackendId, mut params: Value) {
+        let target = parse_backend_token(&params["token"]).and_then(|(id, index)| {
+            let pending = self.pending.get(&(backend, id))?;
+            let token = pending.tokens.get(index)?.clone()?;
+            Some((self.owner(&pending.origin)?, token))
+        });
+        // A token is not valid after the answer to its request.
+        if let Some((client, token)) = target {
+            params["token"] = token;
+            let message = Message::Notification {
+                method: "$/progress".to_string(),
+                params: Some(params),
+            };
+            self.send_to_client(client, message);
+        }
+    }
+
+    /// The client that a request to a backend is for.
+    fn owner(&self, origin: &Origin) -> Option<ClientId> {
+        match origin {
+            Origin::Client(request) => Some(request.client),
+            Origin::Initialize => self.primary,
+            Origin::Shutdown => None,
         }
     }
 
@@ -349,10 +455,10 @@ impl Session {
         self.asked.retain(|_, asked| asked.backend != backend);
         for pending in BTreeMap::into_values(gone) {
             let error = response_error(error_code::INTERNAL_ERROR, "the language server stopped");
-            match pending {
-                Pending::Client(request) => self.respond(request, Err(error)),
-                Pending::Initialize => self.initialize_answered(backend, Err(error)),
-                Pending::Shutdown => {}
+            match pending.origin {
+                Origin::Client(request) => self.respond(request, Err(error)),
+                Origin::Initialize => self.initialize_answered(backend, Err(error)),
+                Origin::Shutdown => {}
             }
         }
         if self.stopping.is_none() {
@@ -401,7 +507,7 @@ impl Session {
             .collect();
         for (backend, initialized) in backends {
             if initialized {
-                self.request_backend(backend, Pending::Shutdown, "shutdown", None);
+                self.request_backend(backend, Origin::Shutdown, "shutdown", None);
             } else {
                 // `shutdown` is not allowed before `initialize`, but `exit` is.
                 self.send_exit(backend);
@@ -431,12 +537,14 @@ impl Session {
     fn request_backend(
         &mut self,
         backend: BackendId,
-        pending: Pending,
+        origin: Origin,
         method: &str,
-        params: Option<Value>,
+        mut params: Option<Value>,
     ) {
         self.last_id += 1;
-        self.pending.insert((backend, self.last_id), pending);
+        let tokens = replace_tokens(params.as_mut(), self.last_id);
+        self.pending
+            .insert((backend, self.last_id), Pending { origin, tokens });
         let request = Message::Request {
             id: Id::Number(self.last_id),
             method: method.to_string(),
@@ -480,6 +588,18 @@ fn response_error(code: i64, message: &str) -> ResponseError {
         code,
         message: message.to_string(),
         data: None,
+    }
+}
+
+/// The ID in the parameters of `$/cancelRequest`.
+fn cancelled_id(mut params: Value) -> Option<Id> {
+    serde_json::from_value(params.get_mut("id")?.take()).ok()
+}
+
+fn cancel(id: i64) -> Message {
+    Message::Notification {
+        method: "$/cancelRequest".to_string(),
+        params: Some(json!({"id": id})),
     }
 }
 
