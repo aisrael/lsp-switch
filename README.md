@@ -2,7 +2,20 @@
 
 `lsp-switch` is a switch between many clients and one or more language servers (LSP servers).
 
-The project is at an early stage. The binaries do not do anything yet.
+The project is at an early stage. Only `lsp-switch config show` works.
+
+## Configuration
+
+Later layers override earlier layers:
+
+1. Built-in defaults ([`default.toml`](crates/config/src/default.toml))
+2. `config.toml`: `--config`, else `LSP_SWITCH_CONFIG`, else `$XDG_CONFIG_HOME/lsp-switch/config.toml` or `~/.config/lsp-switch/config.toml`
+3. Environment variables with the prefix `LSP_SWITCH_`. Two underscores separate the parts of a key: `LSP_SWITCH_DAEMON__IDLE_TIMEOUT_SECS=60`. One underscore can stand for a hyphen in a name. An empty variable has no effect.
+4. The flags `--socket`, `--idle-timeout-secs` and `--openapi-listen`
+
+An unknown key is an error. `lsp-switch config show` prints each effective value and its source.
+
+Names in environment variables are read as lower case, so a variable cannot set a key that has capital letters.
 
 ## Crates
 

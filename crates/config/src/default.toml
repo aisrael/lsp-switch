@@ -1,0 +1,27 @@
+# Built-in defaults. This is the lowest configuration layer.
+
+[daemon]
+idle_timeout_secs = 300
+
+[openapi]
+listen = "unix"
+
+[languages.rust]
+backends = ["rust-analyzer"]
+file_extensions = ["rs"]
+root_markers = ["Cargo.toml"]
+symbol_separators = ["::"]
+
+[languages.python]
+backends = ["basedpyright"]
+file_extensions = ["py", "pyi"]
+root_markers = ["pyproject.toml", "setup.py"]
+symbol_separators = ["."]
+
+[backends.rust-analyzer]
+command = ["rust-analyzer"]
+initialization_options = {}
+
+[backends.basedpyright]
+command = ["basedpyright-langserver", "--stdio"]
+needs_open_documents = true
