@@ -718,6 +718,7 @@ name = "lsp-switch-core"
 version = "0.1.0"
 dependencies = [
  "lsp-switch-lsp",
+ "serde_json",
 ]
 
 [[package]]
