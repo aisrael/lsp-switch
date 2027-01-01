@@ -23,6 +23,9 @@ version = "0.1.0"
 [[package]]
 name = "lsp-switch-core"
 version = "0.1.0"
+dependencies = [
+ "lsp-switch-lsp",
+]
 
 [[package]]
 name = "lsp-switch-lsp"
