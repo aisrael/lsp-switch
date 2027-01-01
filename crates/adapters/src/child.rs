@@ -36,6 +36,9 @@ use crate::transport::write_messages;
 /// The number of messages that can wait for one server.
 const QUEUE_LEN: usize = 1024;
 
+/// The free space that [`ChildServers::wait_for_room`] waits for.
+const ROOM: usize = QUEUE_LEN / 2;
+
 /// How long a server can leave a message unread before it counts as hung.
 const WRITE_LIMIT: Duration = Duration::from_secs(60);
 
@@ -130,6 +133,15 @@ impl ChildServers {
         tokio::spawn(process.supervise(stdout));
         self.servers.insert(backend, Server { queue, kill });
         Ok(())
+    }
+
+    /// Waits until the queue of each server has room. A server that does not read for too long is
+    /// killed, so this ends.
+    pub async fn wait_for_room(&self) {
+        for server in self.servers.values() {
+            // An error means that the server is gone.
+            let _ = server.queue.reserve_many(ROOM).await;
+        }
     }
 
     /// Kills a server. [`Event::BackendExited`] comes when it is gone.
